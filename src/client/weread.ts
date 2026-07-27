@@ -6,18 +6,7 @@
 // 文档: https://github.com/Tencent/WeChatReading
 // ============================================================
 
-import type {
-  BookItem,
-  GatewayRequest,
-  GatewayResponse,
-  ShelfSyncResponse,
-  BookInfoResponse,
-  BookProgressResponse,
-  NotebookSummary,
-  BookmarkItem,
-  ReviewItem,
-  NoteItem,
-} from '../types/weread';
+import type { GatewayRequest, GatewayResponse } from '../types/weread';
 import { Logger } from '../utils/logger';
 
 const log = new Logger('WeReadClient');
@@ -43,223 +32,78 @@ export class WeReadClient {
   }
 
   // ============================================================
-  // 公开接口
+  // 公开接口（直接返回原始 API 响应）
   // ============================================================
 
   /**
-   * 获取书架上所有书籍（含详细信息和阅读进度）
-   *
-   * 流程：
-   * 1. 调 /shelf/sync 获取书架书籍列表
-   * 2. 对每本书调 /book/info 获取详细信息（译者、出版社、ISBN、评分等）
-   * 3. 对每本书调 /book/getprogress 获取阅读进度
+   * 获取书架（原始响应）
+   * API: /shelf/sync
    */
-  async getBookshelf(): Promise<BookItem[]> {
-    log.info('获取书架...');
-
-    // 1. 获取书架
-    const shelfData = await this.request<ShelfSyncResponse>('/shelf/sync', {});
-    const shelfBooks = shelfData.books ?? [];
-    log.info(`书架上有 ${shelfBooks.length} 本电子书`);
-
-    // 2. 获取每本书的详细信息和阅读进度
-    const books: BookItem[] = [];
-
-    for (const shelfBook of shelfBooks) {
-      try {
-        // 并行请求 info 和 progress
-        const [infoData, progressData] = await Promise.all([
-          this.request<BookInfoResponse>('/book/info', { bookid: shelfBook.bookId }),
-          this.request<BookProgressResponse>('/book/getprogress', { bookid: shelfBook.bookId }),
-        ]);
-
-        const book = this.mergeBookData(shelfBook, infoData, progressData);
-        books.push(book);
-      } catch (error) {
-        // 某本书获取失败不影响其他书
-        const msg = error instanceof Error ? error.message : String(error);
-        log.error(`获取书籍详情失败: ${shelfBook.title} (${shelfBook.bookId}) - ${msg}`);
-
-        // 使用书架基本信息作为降级
-        books.push(this.mergeBookData(shelfBook, null, null));
-      }
-    }
-
-    log.info(`获取到 ${books.length} 本书的完整信息`);
-    return books;
-  }
-
-  // ============================================================
-  // 笔记获取
-  // ============================================================
-
-  /**
-   * 获取有笔记的书籍列表（笔记本概览）
-   *
-   * 调用 /user/notebooks，返回每本书的笔记数量统计
-   */
-  async getNotebooks(): Promise<NotebookSummary[]> {
-    log.info('获取笔记本列表...');
-    const data = await this.request<{ notebooks: NotebookSummary[] }>(
-      '/user/notebooks',
-      {}
-    );
-    const notebooks = data.notebooks ?? [];
-    log.info(`共 ${notebooks.length} 本书有笔记`);
-    return notebooks;
+  async getShelfRaw(): Promise<unknown> {
+    return this.request('/shelf/sync', {});
   }
 
   /**
-   * 获取指定书籍的划线标注
-   *
-   * 调用 /book/bookmarklist
+   * 获取书籍信息（原始响应）
+   * API: /book/info
    */
-  async getBookmarks(bookId: string): Promise<BookmarkItem[]> {
-    const data = await this.request<{ items: BookmarkItem[] }>(
-      '/book/bookmarklist',
-      { bookid: bookId }
-    );
-    return data.items ?? [];
+  async getBookInfoRaw(bookId: string): Promise<unknown> {
+    return this.request('/book/info', { bookId: bookId });
   }
 
   /**
-   * 获取指定书籍的想法/点评
-   *
-   * 调用 /review/list/mine
-   */
-  async getReviews(bookId: string): Promise<ReviewItem[]> {
-    const data = await this.request<{ reviews: ReviewItem[] }>(
-      '/review/list/mine',
-      { bookid: bookId }
-    );
-    return data.reviews ?? [];
-  }
-
-  /**
-   * 获取指定书籍的所有笔记（聚合划线 + 想法）
-   *
-   * 将 BookmarkItem 和 ReviewItem 统一转换为 NoteItem
-   */
-  async getNotes(bookId: string, bookTitle: string): Promise<NoteItem[]> {
-    const [bookmarks, reviews] = await Promise.all([
-      this.getBookmarks(bookId),
-      this.getReviews(bookId),
-    ]);
-
-    const notes: NoteItem[] = [];
-
-    // 划线 → NoteItem (type: 'underline')
-    for (const bm of bookmarks) {
-      notes.push({
-        bookId,
-        bookTitle,
-        chapterName: '', // 划线 API 不返回章节名，留空
-        content: bm.markText,
-        type: 'underline',
-        createTime: bm.createTime
-          ? new Date(bm.createTime * 1000).toISOString()
-          : '',
-      });
-    }
-
-    // 想法/点评 → NoteItem (type: 'thought')
-    for (const rv of reviews) {
-      if (rv.content) {
-        notes.push({
-          bookId,
-          bookTitle,
-          chapterName: rv.chapterName ?? '',
-          content: rv.content,
-          type: 'thought',
-          createTime: rv.createTime
-            ? new Date(rv.createTime * 1000).toISOString()
-            : '',
-        });
-      }
-    }
-
-    log.info(
-      `${bookTitle}: ${bookmarks.length} 条划线, ${reviews.length} 条想法, 共 ${notes.length} 条笔记`
-    );
-    return notes;
-  }
-
-  // ============================================================
-  // Raw API（直接返回原始响应，不做处理）
-  // ============================================================
-
-  /**
-   * 获取书籍章节目录（原始响应）
+   * 获取章节目录（原始响应）
+   * API: /book/chapterInfo
    */
   async getChapterInfoRaw(bookId: string): Promise<unknown> {
-    return this.request('/book/chapterInfo', { bookid: bookId });
+    return this.request('/book/chapterinfo', { bookId: bookId });
   }
 
   /**
    * 获取阅读进度（原始响应）
+   * API: /book/getprogress
    */
   async getProgressRaw(bookId: string): Promise<unknown> {
-    return this.request('/book/getprogress', { bookid: bookId });
+    return this.request('/book/getprogress', { bookId: bookId });
   }
 
   /**
-   * 获取书籍详情（原始响应）
+   * 获取所有个人内容（原始响应）
+   * 包括：划线、想法、章节点评、整本书评
+   * API: /book/bookmarklist + /review/list/mine
    */
-  async getBookInfoRaw(bookId: string): Promise<unknown> {
-    return this.request('/book/info', { bookid: bookId });
-  }
-
-  /**
-   * 获取指定书籍的笔记（原始响应，包含划线和想法）
-   */
-  async getBookNotesRaw(bookId: string): Promise<unknown> {
+  async getNotesRaw(bookId: string): Promise<unknown> {
     const [bookmarks, reviews] = await Promise.all([
-      this.request('/book/bookmarklist', { bookid: bookId }),
+      this.request('/book/bookmarklist', { bookId: bookId }),
       this.request('/review/list/mine', { bookid: bookId }),
     ]);
     return { bookmarks, reviews };
   }
 
   /**
-   * 获取所有有笔记的书籍（原始响应）
+   * 获取书籍完整详情（综合接口）
+   * 并行获取：书籍信息、章节目录、阅读进度、划线、个人笔记
    */
-  async getNotebooksRaw(): Promise<unknown> {
-    return this.request('/user/notebooks', {});
-  }
-
-  /**
-   * 获取所有笔记（原始响应，遍历所有有笔记的书籍）
-   */
-  async getAllNotesRaw(): Promise<unknown> {
-    const notebooksData = await this.request<{ notebooks: NotebookSummary[] }>(
-      '/user/notebooks',
-      {}
-    );
-    const notebooks = notebooksData.notebooks ?? [];
-
-    const allNotes: Array<{ bookId: string; bookTitle: string; bookmarks: unknown; reviews: unknown }> = [];
-
-    for (const nb of notebooks) {
-      const [bookmarks, reviews] = await Promise.all([
-        this.request('/book/bookmarklist', { bookid: nb.bookId }),
-        this.request('/review/list/mine', { bookid: nb.bookId }),
+  async getBookDetailRaw(bookId: string): Promise<unknown> {
+    const [bookInfo, chapterInfo, progress, bookmarks, reviews] =
+      await Promise.all([
+        this.request('/book/info', { bookId: bookId }),
+        this.request('/book/chapterinfo', { bookId: bookId }),
+        this.request('/book/getprogress', { bookId: bookId }),
+        this.request('/book/bookmarklist', { bookId: bookId }),
+        this.request('/review/list/mine', { bookid: bookId }),
       ]);
-      allNotes.push({
-        bookId: nb.bookId,
-        bookTitle: nb.book.title,
-        bookmarks,
-        reviews,
-      });
-    }
-
-    return { notebooks: notebooksData, notes: allNotes };
+    return { bookInfo, chapterInfo, progress, bookmarks, reviews };
   }
 
   /**
-   * 获取用户信息与阅读统计（原始响应）
+   * 获取用户信息和阅读统计（原始响应）
+   * API: /readdata/detail
    */
   async getUserInfoRaw(): Promise<unknown> {
-    return this.request('/web/userInfo', {});
+    return this.request('/readdata/detail', {
+      mode: 'overall',
+    });
   }
 
   // ============================================================
@@ -267,12 +111,16 @@ export class WeReadClient {
   // ============================================================
 
   /**
-   * 调用微信读书 API Gateway
+   * 调用微信读书 API Gateway（带重试）
    *
    * 请求格式：
    * - POST https://i.weread.qq.com/api/agent/gateway
    * - Headers: Authorization: Bearer {apiKey}
    * - Body: { api_name, skill_version, ...业务参数 }
+   *
+   * 重试策略：网络错误 / 5xx / 429 自动重试 3 次，指数退避
+   * - 基础延迟 2s，添加随机 jitter 避免重试风暴
+   * - 每次 fetch 带 30s 超时，防止连接挂起
    */
   private async request<T extends GatewayResponse>(
     apiName: string,
@@ -286,83 +134,114 @@ export class WeReadClient {
 
     log.debug(`请求: ${apiName}`, params);
 
-    const response = await fetch(this.gatewayUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
+    const maxRetries = 3;
+    const baseDelayMs = 2000;
+    const fetchTimeoutMs = 30_000;
 
-    if (!response.ok) {
-      const text = await response.text().catch(() => '');
-      throw new Error(
-        `WeChatReading API 失败: ${response.status} ${response.statusText} - ${text}`
-      );
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        // 使用 AbortController 实现 fetch 超时
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), fetchTimeoutMs);
+
+        let response: Response;
+        try {
+          response = await fetch(this.gatewayUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${this.apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timeout);
+        }
+
+        // 可重试的 HTTP 状态：429 / 5xx
+        if (response.status === 429 || response.status >= 500) {
+          const text = await response.text().catch(() => '');
+          throw new RetryableError(
+            `WeChatReading API ${response.status}: ${text}`
+          );
+        }
+
+        if (!response.ok) {
+          const text = await response.text().catch(() => '');
+          throw new NonRetryableError(
+            `WeChatReading API 失败: ${response.status} ${response.statusText} - ${text}`
+          );
+        }
+
+        const data = (await response.json()) as T;
+
+        // 检查业务错误（不重试）
+        if (data.errcode && data.errcode !== 0) {
+          throw new NonRetryableError(
+            `WeChatReading API 错误: ${data.errcode} - ${data.errmsg ?? '未知错误'}`
+          );
+        }
+
+        // 检查升级通知
+        if (data.upgrade_info) {
+          log.warn(`微信读书 Skill 需要升级: ${data.upgrade_info.message}`);
+        }
+
+        return data;
+        } catch (error) {
+        // 业务错误不重试
+        if (error instanceof NonRetryableError) {
+          throw error;
+        }
+
+        // 区分超时错误
+        const isTimeout = error instanceof DOMException && error.name === 'AbortError';
+        const errorMsg = isTimeout
+          ? `请求超时 (${fetchTimeoutMs / 1000}s)`
+          : (error instanceof Error ? error.message : String(error));
+
+        if (attempt < maxRetries) {
+          const jitter = Math.floor(Math.random() * 1000) - 500;
+          const delay = Math.pow(2, attempt) * baseDelayMs + jitter;
+          log.warn(
+            `${apiName} 请求失败 (${attempt + 1}/${maxRetries})，${delay}ms 后重试: ${errorMsg}`
+          );
+          await sleep(delay);
+          continue;
+        }
+        throw new Error(
+          `${apiName} 在 ${maxRetries} 次重试后仍失败: ${errorMsg}`
+        );
+      }
     }
 
-    const data = (await response.json()) as T;
-
-    // 检查业务错误
-    if (data.errcode && data.errcode !== 0) {
-      throw new Error(`WeChatReading API 错误: ${data.errcode} - ${data.errmsg ?? '未知错误'}`);
-    }
-
-    // 检查升级通知
-    if (data.upgrade_info) {
-      log.warn(`微信读书 Skill 需要升级: ${data.upgrade_info.message}`);
-    }
-
-    return data;
+    // 理论上不会到这里
+    throw new Error('未预期的重试循环退出');
   }
+}
 
-  // ============================================================
-  // 数据合并
-  // ============================================================
+// ============================================================
+// 重试工具
+// ============================================================
 
-  /**
-   * 合并书架、书籍详情、阅读进度数据
-   */
-  private mergeBookData(
-    shelf: { bookId: string; title: string; author: string; cover: string; category: string; readUpdateTime: number; finishReading: number; isTop: number; secret: number },
-    info: BookInfoResponse | null,
-    progress: BookProgressResponse | null
-  ): BookItem {
-    return {
-      // 来自 /shelf/sync
-      bookId: shelf.bookId,
-      title: shelf.title,
-      author: shelf.author,
-      cover: shelf.cover,
-      category: shelf.category,
-      finishReading: shelf.finishReading === 1,
-      isTop: shelf.isTop === 1,
-      secret: shelf.secret === 1,
-      readUpdateTime: shelf.readUpdateTime
-        ? new Date(shelf.readUpdateTime * 1000).toISOString()
-        : '',
-
-      // 来自 /book/info
-      translator: info?.translator ?? '',
-      intro: info?.intro ?? '',
-      publisher: info?.publisher ?? '',
-      publishTime: info?.publishTime ?? '',
-      isbn: info?.isbn ?? '',
-      wordCount: info?.wordCount ?? 0,
-      newRating: info?.newRating ?? 0,
-      newRatingCount: info?.newRatingCount ?? 0,
-
-      // 来自 /book/getprogress
-      readingProgress: progress?.book?.progress ?? 0,
-      totalReadingTime: progress?.book?.recordReadingTime ?? 0,
-      lastReadingTime: progress?.book?.updateTime
-        ? new Date(progress.book.updateTime * 1000).toISOString()
-        : '',
-      finishTime: progress?.book?.finishTime
-        ? new Date(progress.book.finishTime * 1000).toISOString()
-        : null,
-      isStartReading: progress?.book?.isStartReading ?? false,
-    };
+/** 可重试的错误（用于标记 429/5xx） */
+class RetryableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RetryableError';
   }
+}
+
+/** 不可重试的错误（业务逻辑错误） */
+class NonRetryableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableError';
+  }
+}
+
+/** 延迟指定毫秒 */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

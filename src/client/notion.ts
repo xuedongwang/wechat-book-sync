@@ -1,102 +1,149 @@
 // ============================================================
-// Notion 客户端封装 + 属性构建工具
+// Notion 客户端（Cloudflare Workers 兼容）
+//
+// 使用官方 @notionhq/client SDK
+// 文档: https://developers.notion.com/reference/intro
 // ============================================================
 
 import { Client } from '@notionhq/client';
-import { truncate } from '../utils';
+import { Logger } from '../utils/logger';
 
-/**
- * 创建适配 Cloudflare Workers 的 Notion Client
- *
- * 官方 SDK 依赖 Node.js https 模块，需要注入 Workers 的原生 fetch。
- *
- * notionVersion 必须 >= 2025-09-03，否则查询包含多个数据源（child_data_source_ids）
- * 的数据库会报错："Databases with multiple data sources are not supported in this API version."
- */
-export function createNotionClient(token: string): Client {
-  return new Client({
-    auth: token,
-    notionVersion: '2025-09-03',
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    fetch: ((url: string, init?: any) =>
-      fetch(url, init)) as unknown as typeof globalThis.fetch,
-  });
+const log = new Logger('NotionClient');
+
+export interface NotionConfig {
+  apiKey: string;
+  databaseId: string;
 }
 
-// ============================================================
-// Notion 属性值构建工具
-// ============================================================
+export class NotionClient {
+  private client: Client;
+  private databaseId: string;
+  /** 缓存 data_source_id（2025-09-03 起查询需要 data_source_id 而非 database_id） */
+  private dataSourceId: string | null = null;
 
-export const NotionProp = {
-  /** 标题属性 */
-  title(content: string) {
-    return {
-      title: [{ text: { content: truncate(content, 2000) } }],
-    };
-  },
-
-  /** 富文本属性 */
-  richText(content: string, maxLength = 2000) {
-    return {
-      rich_text: [{ text: { content: truncate(content, maxLength) } }],
-    };
-  },
-
-  /** 数字属性 */
-  number(value: number | undefined | null) {
-    return {
-      number: value !== undefined && value !== null && !isNaN(value) ? value : null,
-    };
-  },
-
-  /** URL 属性 */
-  url(value: string | undefined | null) {
-    return { url: value || null };
-  },
-
-  /** 单选属性 */
-  select(name: string | undefined | null) {
-    return { select: name ? { name } : null };
-  },
+  constructor(config: NotionConfig) {
+    this.databaseId = config.databaseId;
+    this.client = new Client({
+      auth: config.apiKey,
+      notionVersion: '2025-09-03',
+      // 请求超时 30s，防止连接挂起
+      timeoutMs: 30_000,
+      // 内置重试：429 / 5xx 自动重试，指数退避（1s → 2s → 4s，最大 60s）
+      retry: {
+        maxRetries: 3,
+        initialRetryDelayMs: 1000,
+        maxRetryDelayMs: 60_000,
+      },
+      // Cloudflare Workers 使用全局 fetch
+      fetch: globalThis.fetch.bind(globalThis),
+    });
+  }
 
   /**
-   * Status 属性（Notion 内置三态类型）
+   * 获取 data_source_id（懒加载 + 缓存）
    *
-   * API 接受该 status 属性下自定义的选项名（与 UI 显示一致）。
-   * 例如数据库里配置了"计划中/在读/已读完"，就直接传对应的字符串。
-   * 传 null 表示清空状态。
+   * 2025-09-03 起，查询接口从 /databases/{id}/query 改为 /data_sources/{id}/query
+   * 需要先调用 databases.retrieve 获取 data_source_id
    */
-  status(name: string | null) {
-    if (!name) return { status: null };
-    return { status: { name } };
-  },
+  private async getDataSourceId(): Promise<string> {
+    if (this.dataSourceId) return this.dataSourceId;
 
-  /** 多选属性 */
-  multiSelect(names: string[]) {
-    return {
-      multi_select: names.filter(Boolean).map((name) => ({ name })),
+    log.debug('获取 data_source_id...');
+    const db = await this.client.databases.retrieve({
+      database_id: this.databaseId,
+    });
+
+    // databases.retrieve 返回 data_sources 数组，取第一个
+    if ('data_sources' in db && db.data_sources && db.data_sources.length > 0) {
+      this.dataSourceId = db.data_sources[0].id;
+    } else {
+      // fallback：单源数据库的 data_source_id 通常等于 database_id
+      this.dataSourceId = db.id;
+    }
+
+    log.debug(`data_source_id: ${this.dataSourceId}`);
+    return this.dataSourceId;
+  }
+
+  /**
+   * 按书籍ID查找已存在的页面
+   * 使用 /v1/data_sources/{data_source_id}/query 接口
+   */
+  async findPageByBookId(bookId: string): Promise<string | null> {
+    const dataSourceId = await this.getDataSourceId();
+    const response = await this.client.dataSources.query({
+      data_source_id: dataSourceId,
+      filter: {
+        property: '书籍ID',
+        rich_text: { equals: bookId },
+      },
+      page_size: 1,
+    });
+
+    return response.results.length > 0 ? response.results[0].id : null;
+  }
+
+  /**
+   * 在数据库中创建新页面
+   */
+  async createPage(
+    properties: Record<string, unknown>,
+    coverUrl?: string
+  ): Promise<string> {
+    log.debug('创建页面', { bookId: this.extractBookId(properties) });
+
+    const body: Record<string, unknown> = {
+      parent: { database_id: this.databaseId },
+      properties,
     };
-  },
 
-  /** 日期属性 */
-  date(value: string | undefined | null) {
-    if (!value) return { date: null };
-    // 确保是合法的 ISO 日期格式
-    const d = new Date(value);
-    if (isNaN(d.getTime())) return { date: null };
-    return { date: { start: d.toISOString() } };
-  },
+    if (coverUrl) {
+      body.cover = {
+        type: 'external',
+        external: { url: coverUrl },
+      };
+    }
 
-  /** 文件属性（外部 URL） */
-  files(name: string, url: string | undefined | null) {
-    if (!url) return { files: [] };
-    return {
-      files: [{ name: name || 'cover', type: 'external', external: { url } }],
-    };
-  },
+    const response = await this.client.request<{ id: string }>({
+      path: 'pages',
+      method: 'post',
+      body,
+    });
 
-  /** 关联属性 */
-  relation(pageId: string) {
-    return { relation: [{ id: pageId }] };
-  },
-};
+    return response.id;
+  }
+
+  /**
+   * 更新已有页面
+   */
+  async updatePage(
+    pageId: string,
+    properties: Record<string, unknown>,
+    coverUrl?: string
+  ): Promise<void> {
+    log.debug('更新页面', { pageId, bookId: this.extractBookId(properties) });
+
+    const body: Record<string, unknown> = { properties };
+
+    if (coverUrl) {
+      body.cover = {
+        type: 'external',
+        external: { url: coverUrl },
+      };
+    }
+
+    await this.client.request({
+      path: `pages/${pageId}`,
+      method: 'patch',
+      body,
+    });
+  }
+
+  /** 从属性中提取书籍ID（用于日志） */
+  private extractBookId(properties: Record<string, unknown>): string {
+    const prop = properties['书籍ID'] as
+      | { rich_text: Array<{ plain_text: string }> }
+      | undefined;
+    return prop?.rich_text?.[0]?.plain_text ?? 'unknown';
+  }
+}
